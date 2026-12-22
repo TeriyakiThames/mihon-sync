@@ -49,6 +49,10 @@ class DebugInfoScreen : Screen() {
                         title = BackupSchemaScreen.TITLE,
                         onClick = { navigator.push(BackupSchemaScreen()) },
                     ),
+                    Preference.PreferenceItem.TextPreference(
+                        title = SyncLogScreen.TITLE,
+                        onClick = { navigator.push(SyncLogScreen()) },
+                    ),
                     getAppInfoGroup(),
                     getDeviceInfoGroup(),
                 )

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -174,7 +175,13 @@ object SettingsSyncScreen : SearchableSettings {
                                     if (success) {
                                         context.toast(MR.strings.sync_success)
                                     } else {
-                                        context.toast(MR.strings.sync_failed)
+                                        val detail = syncManager.lastErrorMessage?.takeIf { it.isNotBlank() }
+                                        val message = if (detail != null) {
+                                            "${context.stringResource(MR.strings.sync_failed)}: $detail"
+                                        } else {
+                                            context.stringResource(MR.strings.sync_failed)
+                                        }
+                                        context.toast(message, duration = Toast.LENGTH_LONG)
                                     }
                                 }
                             }

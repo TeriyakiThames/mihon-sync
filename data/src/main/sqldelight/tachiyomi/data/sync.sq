@@ -264,16 +264,16 @@ UPDATE manga
 SET is_syncing = 0
 WHERE is_syncing != 0;
 
--- Clear dirty flags on specific chapters
+-- Clear dirty flags on specific chapters while suppressing update trigger
 clearDirtyChaptersByIds:
 UPDATE chapter
-SET is_dirty = 0
+SET is_dirty = 0, is_syncing = 1
 WHERE id IN :chapterIds;
 
--- Clear dirty flags on specific mangas
+-- Clear dirty flags on specific mangas while suppressing update trigger
 clearDirtyMangasByIds:
 UPDATE manga
-SET is_dirty = 0
+SET is_dirty = 0, is_syncing = 1
 WHERE id IN :mangaIds;
 
 -- Clear dirty flags on specific history records
