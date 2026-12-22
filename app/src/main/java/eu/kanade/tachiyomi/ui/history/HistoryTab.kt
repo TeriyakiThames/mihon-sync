@@ -97,7 +97,12 @@ data object HistoryTab : Tab {
                     val message = if (success) {
                         context.stringResource(MR.strings.sync_success)
                     } else {
-                        context.stringResource(MR.strings.sync_failed)
+                        val detail = syncManager.lastErrorMessage?.takeIf { it.isNotBlank() }
+                        if (detail != null) {
+                            "${context.stringResource(MR.strings.sync_failed)}: $detail"
+                        } else {
+                            context.stringResource(MR.strings.sync_failed)
+                        }
                     }
                     snackbarHostState.showSnackbar(message)
                 }

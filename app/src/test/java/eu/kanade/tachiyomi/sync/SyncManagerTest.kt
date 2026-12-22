@@ -284,6 +284,18 @@ class SyncManagerTest {
         val success = syncManager.pullFromOrigin()
         assertFalse(success)
         assertFalse(syncManager.isSyncing.value)
+        assertEquals("RuntimeException: Network error", syncManager.lastErrorMessage)
+    }
+
+    @Test
+    fun `lastErrorMessage clears after a subsequent successful sync`() = runBlocking {
+        coEvery { apiClient.pullUpdates(any()) } throws RuntimeException("Temporary outage")
+        assertFalse(syncManager.syncNow(force = true))
+        assertEquals("RuntimeException: Temporary outage", syncManager.lastErrorMessage)
+
+        coEvery { apiClient.pullUpdates(any()) } returns SyncUpdatesResponse(updates = emptyList())
+        assertTrue(syncManager.syncNow(force = true))
+        assertEquals(null, syncManager.lastErrorMessage)
     }
 
     @Test

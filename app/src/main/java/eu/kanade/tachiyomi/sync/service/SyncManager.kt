@@ -37,6 +37,7 @@ class SyncManager(
     private val diffEngine: SyncDiffEngine,
     private val merger: SyncMerger,
     private val apiClient: SyncApiClient,
+    private val syncLogManager: SyncLogManager? = null,
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val syncMutex = Mutex()
@@ -44,6 +45,10 @@ class SyncManager(
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
     private var debounceJob: Job? = null
     var lastSyncCompletedTimestamp: Long = 0L
+        internal set
+
+    @Volatile
+    var lastErrorMessage: String? = null
         internal set
 
     private val json = Json {
@@ -131,16 +136,40 @@ class SyncManager(
      */
     suspend fun pullFromOrigin(force: Boolean = false): Boolean {
         if (!force && !isSyncEnabled()) return false
-        if (!syncPreferences.isConfigured()) return false
+        if (!syncPreferences.isConfigured()) {
+            val msg = "Sync is not configured (missing server URL, room ID, or key)"
+            lastErrorMessage = msg
+            syncLogManager?.record("PULL", "FAILED", 0L, msg)
+            return false
+        }
 
         return syncMutex.withLock {
             _isSyncing.value = true
+            val startTime = System.currentTimeMillis()
             try {
-                internalPull()
+                val stats = internalPull()
+                val duration = System.currentTimeMillis() - startTime
                 lastSyncCompletedTimestamp = System.currentTimeMillis()
+                lastErrorMessage = null
+                syncLogManager?.record(
+                    operation = "PULL",
+                    status = "SUCCESS",
+                    durationMs = duration,
+                    message = stats.toSummaryMessage(),
+                )
                 true
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e) { "Pull from origin failed: ${e.message}" }
+                val duration = System.currentTimeMillis() - startTime
+                val errorSummary = formatExceptionSummary(e)
+                lastErrorMessage = errorSummary
+                syncLogManager?.record(
+                    operation = "PULL",
+                    status = "FAILED",
+                    durationMs = duration,
+                    message = errorSummary,
+                    errorDetails = buildErrorDetails(e),
+                )
+                logcat(LogPriority.ERROR, e) { "Pull from origin failed: $errorSummary" }
                 false
             } finally {
                 _isSyncing.value = false
@@ -154,13 +183,19 @@ class SyncManager(
      */
     suspend fun pushToOrigin(force: Boolean = false): Boolean {
         if (!force && !isSyncEnabled()) return false
-        if (!syncPreferences.isConfigured()) return false
+        if (!syncPreferences.isConfigured()) {
+            val msg = "Sync is not configured (missing server URL, room ID, or key)"
+            lastErrorMessage = msg
+            syncLogManager?.record("SYNC", "FAILED", 0L, msg)
+            return false
+        }
 
         return syncMutex.withLock {
             _isSyncing.value = true
+            val startTime = System.currentTimeMillis()
             try {
                 // Rebase: pull remote updates first to reconcile state
-                internalPull()
+                val pullStats = internalPull()
 
                 val encryptionKey = syncPreferences.encryptionKey.get()
                 val currentPushWatermark = getEffectivePushWatermark()
@@ -170,7 +205,7 @@ class SyncManager(
                     localDiff.history.isNotEmpty() ||
                     localDiff.mangas.isNotEmpty()
 
-                if (hasChanges) {
+                val pushSummary = if (hasChanges) {
                     val localPayloadJson = json.encodeToString(localDiff)
                     val encryptedPayload = CryptoUtil.encryptString(localPayloadJson, encryptionKey)
                     val pushTimestamp = System.currentTimeMillis()
@@ -184,12 +219,34 @@ class SyncManager(
                     syncPreferences.lastPushTimestamp.set(serverTimestamp)
                     updateSyncTimestamp(serverTimestamp)
                     logcat(LogPriority.INFO) { "Pushed local modifications successfully. Watermark: $serverTimestamp" }
+                    "Pushed m=${localDiff.mangas.size}, c=${localDiff.chapters.size}, " +
+                        "h=${localDiff.history.size} (${encryptedPayload.length} chars)"
+                } else {
+                    "No local changes to push"
                 }
 
+                val duration = System.currentTimeMillis() - startTime
                 lastSyncCompletedTimestamp = System.currentTimeMillis()
+                lastErrorMessage = null
+                syncLogManager?.record(
+                    operation = if (hasChanges) "PUSH" else "SYNC",
+                    status = "SUCCESS",
+                    durationMs = duration,
+                    message = "${pullStats.toSummaryMessage()}; $pushSummary",
+                )
                 true
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e) { "Push to origin failed: ${e.message}" }
+                val duration = System.currentTimeMillis() - startTime
+                val errorSummary = formatExceptionSummary(e)
+                lastErrorMessage = errorSummary
+                syncLogManager?.record(
+                    operation = "SYNC",
+                    status = "FAILED",
+                    durationMs = duration,
+                    message = errorSummary,
+                    errorDetails = buildErrorDetails(e),
+                )
+                logcat(LogPriority.ERROR, e) { "Push to origin failed: $errorSummary" }
                 false
             } finally {
                 _isSyncing.value = false
@@ -208,10 +265,28 @@ class SyncManager(
         return pushToOrigin(force = force)
     }
 
+    private data class PullStats(
+        val pages: Int,
+        val hadSnapshot: Boolean,
+        val updatesMerged: Int,
+        val updatesSkippedSelf: Int,
+        val pushedSnapshot: Boolean,
+    ) {
+        fun toSummaryMessage(): String {
+            return buildString {
+                append("Pulled $pages page(s)")
+                if (hadSnapshot) append(", snapshot")
+                append(", merged $updatesMerged update(s)")
+                if (updatesSkippedSelf > 0) append(" ($updatesSkippedSelf self skipped)")
+                if (pushedSnapshot) append(", pushed snapshot")
+            }
+        }
+    }
+
     /**
      * Core pull logic executed under `syncMutex`.
      */
-    private suspend fun internalPull() {
+    private suspend fun internalPull(): PullStats {
         val encryptionKey = syncPreferences.encryptionKey.get()
         val currentDevice = syncPreferences.deviceId.get()
         val pullWatermark = getEffectivePullWatermark()
@@ -220,9 +295,15 @@ class SyncManager(
         var hasMoreToPull = true
         var maxObservedTimestamp = pullWatermark
         var serverRequestedSnapshot = false
+        var pagesPulled = 0
+        var hadSnapshot = false
+        var updatesMerged = 0
+        var updatesSkippedSelf = 0
+        var pushedSnapshot = false
 
         while (hasMoreToPull) {
             val pullResponse = apiClient.pullUpdates(sinceTimestamp = currentPullSince)
+            pagesPulled++
             if (pullResponse.needsSnapshot) {
                 serverRequestedSnapshot = true
             }
@@ -230,6 +311,7 @@ class SyncManager(
             // Merge snapshot first if present
             val snapshot = pullResponse.snapshot
             if (snapshot != null) {
+                hadSnapshot = true
                 if (snapshot.timestamp > maxObservedTimestamp) {
                     maxObservedTimestamp = snapshot.timestamp
                 }
@@ -239,7 +321,7 @@ class SyncManager(
                     merger.merge(snapshotPayload)
                 } catch (e: Exception) {
                     logcat(LogPriority.ERROR, e) { "Failed to decrypt or merge snapshot ${snapshot.id}" }
-                    throw e
+                    throw IllegalStateException("Failed to decrypt or merge snapshot ${snapshot.id}: ${e.message}", e)
                 }
             }
 
@@ -251,6 +333,7 @@ class SyncManager(
                 }
 
                 if (!update.deviceId.isNullOrBlank() && update.deviceId == currentDevice) {
+                    updatesSkippedSelf++
                     continue
                 }
 
@@ -260,7 +343,7 @@ class SyncManager(
                     remotePayloads.add(remotePayload)
                 } catch (e: Exception) {
                     logcat(LogPriority.ERROR, e) { "Failed to decrypt or merge sync update ${update.id}" }
-                    throw e
+                    throw IllegalStateException("Failed to decrypt or merge update ${update.id}: ${e.message}", e)
                 }
             }
 
@@ -268,6 +351,7 @@ class SyncManager(
             if (remotePayloads.isNotEmpty()) {
                 val consolidatedPayload = merger.consolidate(remotePayloads)
                 merger.merge(consolidatedPayload)
+                updatesMerged += remotePayloads.size
             }
 
             // Commit pull watermark after successfully merged batch
@@ -295,6 +379,7 @@ class SyncManager(
                 val snapshotResponse = apiClient.pushSnapshot(encryptedSnapshot, snapshotTimestamp)
                 val serverSnapshotTs = snapshotResponse.timestamp ?: snapshotTimestamp
                 diffEngine.clearLastExtractedDirty()
+                pushedSnapshot = true
                 if (serverSnapshotTs > maxObservedTimestamp) {
                     maxObservedTimestamp = serverSnapshotTs
                     syncPreferences.lastPullTimestamp.set(maxObservedTimestamp)
@@ -305,6 +390,30 @@ class SyncManager(
                 logcat(LogPriority.WARN, e) { "Failed to push opportunistic snapshot: ${e.message}" }
             }
         }
+
+        return PullStats(
+            pages = pagesPulled,
+            hadSnapshot = hadSnapshot,
+            updatesMerged = updatesMerged,
+            updatesSkippedSelf = updatesSkippedSelf,
+            pushedSnapshot = pushedSnapshot,
+        )
+    }
+
+    private fun formatExceptionSummary(e: Throwable): String {
+        val type = e::class.simpleName ?: "Exception"
+        val message = e.message?.takeIf { it.isNotBlank() } ?: "No error message"
+        return "$type: $message"
+    }
+
+    private fun buildErrorDetails(e: Throwable): String {
+        return generateSequence(e) { it.cause }
+            .take(5)
+            .mapIndexed { index, throwable ->
+                val prefix = if (index == 0) "Error" else "Caused by"
+                "$prefix: ${throwable::class.java.name}: ${throwable.message ?: "(no message)"}"
+            }
+            .joinToString("\n")
     }
 
     private fun getEffectivePullWatermark(): Long {

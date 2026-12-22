@@ -33,6 +33,7 @@ import eu.kanade.tachiyomi.extension.util.ExtensionInstallActivity
 import eu.kanade.tachiyomi.network.JavaScriptEngine
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.NetworkPreferences
+import eu.kanade.tachiyomi.sync.service.SyncLogManager
 import eu.kanade.tachiyomi.sync.service.SyncManager
 import eu.kanade.tachiyomi.sync.service.SyncPreferences
 import eu.kanade.tachiyomi.ui.base.delegate.SecureActivityDelegateImpl
@@ -97,6 +98,7 @@ interface AppGraph : ViewModelGraph {
     val downloadPreferences: DownloadPreferences
     val syncPreferences: SyncPreferences
     val syncManager: SyncManager
+    val syncLogManager: SyncLogManager
 
     val crashLogUtil: CrashLogUtil
 

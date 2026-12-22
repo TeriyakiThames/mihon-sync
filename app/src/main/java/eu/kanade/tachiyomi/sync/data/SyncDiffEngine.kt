@@ -137,19 +137,33 @@ class SyncDiffEngine(
 
     /**
      * Clears local `is_dirty` flags on all rows extracted during the previous [extractDiff] call.
+     * Chunks ID lists to stay safely below SQLite's bind variable limit (999 on older Android versions)
+     * and resets `is_syncing` after clearing so update triggers do not re-mark rows as dirty.
      */
     suspend fun clearLastExtractedDirty() {
         if (lastExtractedChapterIds.isNotEmpty()) {
-            database.syncQueries.clearDirtyChaptersByIds(lastExtractedChapterIds)
+            lastExtractedChapterIds.chunked(SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
+                database.syncQueries.clearDirtyChaptersByIds(chunk)
+                database.syncQueries.resetChapterIsSyncingByIds(chunk)
+            }
             lastExtractedChapterIds = emptyList()
         }
         if (lastExtractedMangaIds.isNotEmpty()) {
-            database.syncQueries.clearDirtyMangasByIds(lastExtractedMangaIds)
+            lastExtractedMangaIds.chunked(SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
+                database.syncQueries.clearDirtyMangasByIds(chunk)
+                database.syncQueries.resetMangaIsSyncingByIds(chunk)
+            }
             lastExtractedMangaIds = emptyList()
         }
         if (lastExtractedHistoryIds.isNotEmpty()) {
-            database.syncQueries.clearDirtyHistoryByIds(lastExtractedHistoryIds)
+            lastExtractedHistoryIds.chunked(SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
+                database.syncQueries.clearDirtyHistoryByIds(chunk)
+            }
             lastExtractedHistoryIds = emptyList()
         }
+    }
+
+    companion object {
+        const val SQLITE_BIND_CHUNK_SIZE = 500
     }
 }
